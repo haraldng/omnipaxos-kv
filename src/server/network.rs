@@ -30,7 +30,7 @@ pub struct Network {
     pub client_messages: Receiver<(ClientId, ClientMessage)>,
 }
 
-fn get_addrs(config: OmniPaxosKVConfig) -> (SocketAddr, Vec<SocketAddr>) {
+async fn get_addrs(config: OmniPaxosKVConfig) -> (SocketAddr, Vec<SocketAddr>) {
     let listen_address_str = format!(
         "{}:{}",
         config.local.listen_address, config.local.listen_port
@@ -38,15 +38,36 @@ fn get_addrs(config: OmniPaxosKVConfig) -> (SocketAddr, Vec<SocketAddr>) {
     let listen_address = SocketAddr::from_str(&listen_address_str).expect(&format!(
         "{listen_address_str} is an invalid listen address"
     ));
-    let node_addresses: Vec<SocketAddr> = config
+    let string_addresses = config
         .cluster
         .node_addrs
-        .into_iter()
-        .map(|addr_str| match addr_str.to_socket_addrs() {
-            Ok(mut addrs) => addrs.next().unwrap(),
-            Err(e) => panic!("Address {addr_str} is invalid: {e}"),
-        })
-        .collect();
+        .into_iter();
+    let mut node_addresses: Vec<SocketAddr> = Vec::new(); 
+    let max_retries = 10;
+    for addr_str in string_addresses {
+        let mut attempts = 0;
+        
+        loop {
+            // tokio::net::lookup_host is non-blocking
+            match addr_str.to_socket_addrs() {
+                Ok(mut addrs) => {
+                    node_addresses.push(addrs.next().unwrap());
+                    break;
+                }
+                Err(e) => {
+                    if attempts >= max_retries {
+                        panic!("Failed to resolve DNS for {} after {} attempts: {}", addr_str, max_retries, e);
+                    }
+                }
+            }
+            
+            println!("Waiting for Docker DNS to resolve {}... ({}/{})", addr_str, attempts + 1, max_retries);
+            
+            // tokio::time::sleep yields the thread back to the runtime
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            attempts += 1;
+        }
+    }
     (listen_address, node_addresses)
 }
 
@@ -54,7 +75,7 @@ impl Network {
     // Creates a new network with connections other server nodes in the cluster and any clients.
     // Waits until connections to all servers and clients are established before resolving.
     pub async fn new(config: OmniPaxosKVConfig, batch_size: usize) -> Self {
-        let (listen_address, node_addresses) = get_addrs(config.clone());
+        let (listen_address, node_addresses) = get_addrs(config.clone()).await;
         let id = config.local.server_id;
         let peer_addresses: Vec<(NodeId, SocketAddr)> = config
             .cluster
